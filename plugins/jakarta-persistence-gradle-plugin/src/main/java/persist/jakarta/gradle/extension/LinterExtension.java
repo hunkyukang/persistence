@@ -1,17 +1,17 @@
-package persist.jakarta.gradle.extension
+package persist.jakarta.gradle.extension;
 
-import org.gradle.api.provider.MapProperty
-import org.gradle.api.provider.Property
-import org.gradle.api.provider.SetProperty
-import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.Optional
+import org.gradle.api.provider.MapProperty;
+import org.gradle.api.provider.Property;
+import org.gradle.api.provider.SetProperty;
+import org.gradle.api.tasks.Input;
+import org.gradle.api.tasks.Optional;
 
 /**
  * Named DSL extension for managing static compile-time query and entity model verification linters.
  *
  * @since 1.6.0
  */
-interface LinterExtension {
+public interface LinterExtension {
 
     /**
      * Toggles whether the static @NamedQuery and entity model analysis tasks should execute.
@@ -20,7 +20,7 @@ interface LinterExtension {
      * @return The lazy property tracking the linter activation state.
      */
     @Input
-    Property<Boolean> getEnabled()
+    Property<Boolean> getEnabled();
 
     /**
      * Toggles whether discovering a query syntax error or entity model anti-pattern
@@ -30,7 +30,7 @@ interface LinterExtension {
      * @return The lazy property tracking the build failure strategy on errors.
      */
     @Input
-    Property<Boolean> getFailOnError()
+    Property<Boolean> getFailOnError();
 
     /**
      * Toggles whether sub-critical semantic validation warnings should be muted.
@@ -39,7 +39,7 @@ interface LinterExtension {
      * @return The lazy property tracking the warning suppression strategy.
      */
     @Input
-    Property<Boolean> getIgnoreWarnings()
+    Property<Boolean> getIgnoreWarnings();
 
     /**
      * Optional allow-list of specific entity model rule IDs to enforce
@@ -50,7 +50,7 @@ interface LinterExtension {
      */
     @Input
     @Optional
-    SetProperty<String> getIncludedRules()
+    SetProperty<String> getIncludedRules();
 
     /**
      * Optional set of rule IDs to suppress during entity model linting
@@ -61,7 +61,7 @@ interface LinterExtension {
      */
     @Input
     @Optional
-    SetProperty<String> getExcludedRules()
+    SetProperty<String> getExcludedRules();
 
     /**
      * Vendor-specific configuration settings forwarded to underlying
@@ -75,6 +75,16 @@ interface LinterExtension {
      */
     @Input
     @Optional
-    MapProperty<String, Object> getSettings()
+    MapProperty<String, Object> getSettings();
+
+    /** Overrides individual entity or named query rules with ERROR, WARNING, or INFO. */
+    @Input
+    @Optional
+    MapProperty<String, String> getSeverityOverrides();
+
+    /** Sets the severity for a rule, for example {@code severity("JPA001", "WARNING")}. */
+    default void severity(String ruleId, String level) {
+        getSeverityOverrides().put(ruleId, level);
+    }
 
 }

@@ -744,6 +744,8 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         then: "both cacheable tasks are restored directly from the build cache"
         secondResult.task(":stock-management-persistence-module:lintNamedQueries").outcome == TaskOutcome.FROM_CACHE
         secondResult.task(":stock-management-persistence-module:generateJPAGraalVMMetadata").outcome == TaskOutcome.FROM_CACHE
+        File sarifReport = testProjectDir.resolve('stock-management-persistence-module/build/reports/persistence/lintNamedQueries.sarif').toFile()
+        sarifRun(sarifReport).results.isEmpty()
     }
 
     def "should generate multi-dialect offline SQL DDL scripts per action and restore from build cache"() {
@@ -859,6 +861,8 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         then: "the lintEntityModel output is restored directly from the build cache"
         secondResult.task(":stock-management-persistence-module:lintEntityModel").outcome == TaskOutcome.FROM_CACHE
         reportFile.exists()
+        File sarifReport = testProjectDir.resolve('stock-management-persistence-module/build/reports/persistence/lintEntityModel.sarif').toFile()
+        sarifRun(sarifReport).results.every { it.level != 'error' }
     }
 
     def "should fail build when lintEntityModel detects JPA entity anti-patterns and allow suppression via ignoredRules"() {
@@ -1022,6 +1026,145 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         then: "the cross-module DDL subtask is restored directly from the build cache"
         secondResult.task(":bookstore-service-module:generatePostgresCreatePersistenceDDL").outcome == TaskOutcome.FROM_CACHE
         ddlFile.exists()
+    }
+
+    def "should report entity severity overrides in deterministic SARIF and JSON"() {
+        given:
+        File module = testProjectDir.resolve('test-lint-valid-persistence-module').toFile()
+        new File(module, 'src/main/java/com/example/model/SarifEntity.java').text = '''
+            package com.example.model;
+
+            import java.util.Set;
+            import jakarta.persistence.Entity;
+            import jakarta.persistence.FetchType;
+            import jakarta.persistence.Id;
+            import jakarta.persistence.OneToMany;
+
+            @Entity
+            public final class SarifEntity {
+                @Id
+                private Long id;
+
+                @OneToMany(fetch = FetchType.EAGER)
+                private Set<SarifEntity> children;
+            }
+        '''.stripIndent()
+        File buildFile = new File(module, 'build.gradle')
+        buildFile << '''
+            persistence.main.linter {
+                includedRules = ['JPA002', 'JPA004']
+                ignoreWarnings = true
+                severity 'JPA002', 'INFO'
+                severity 'JPA004', 'ERROR'
+            }
+        '''.stripIndent()
+        String task = ':test-lint-valid-persistence-module:lintEntityModel'
+        File report = new File(module, 'build/reports/persistence/lintEntityModel.sarif')
+        File json = new File(module, 'build/reports/persistence/lintEntityModel-report.json')
+        def slurper = new JsonSlurper()
+
+        when:
+        def promoted = createRunner().withArguments(task, '--configuration-cache').buildAndFail()
+        String firstReport = report.getText('UTF-8')
+        def run = sarifRun(report)
+
+        then:
+        promoted.task(task).outcome == TaskOutcome.FAILED
+        slurper.parse(json).errorCount == 1
+        slurper.parse(json).warningCount == 0
+        slurper.parse(json).infoCount == 1
+        run.tool.driver.rules*.id == ['JPA002', 'JPA004']
+        run.results.collectEntries { [(it.ruleId): it.level] } == ['JPA002': 'note', 'JPA004': 'error']
+        run.results.every {
+            it.message.text && it.locations[0].physicalLocation.artifactLocation.uri ==
+                'test-lint-valid-persistence-module/src/main/java/com/example/model/SarifEntity.java'
+        }
+
+        when:
+        createRunner().withArguments(task, '--rerun-tasks', '--configuration-cache').buildAndFail()
+
+        then:
+        report.getText('UTF-8') == firstReport
+
+        when:
+        buildFile << "\npersistence.main.linter.severity('JPA004', 'INFO')\n"
+        def downgraded = createRunner().withArguments(task, '--configuration-cache').build()
+
+        then:
+        downgraded.task(task).outcome == TaskOutcome.SUCCESS
+        slurper.parse(json).errorCount == 0
+        slurper.parse(json).infoCount == 2
+        sarifRun(report).results*.level == ['note', 'note']
+    }
+
+    def "should use effective named query severities for reports and build failure"() {
+        given:
+        File module = testProjectDir.resolve('test-lint-persistence-module').toFile()
+        new File(module, 'src/main/java/com/example/model/StyleEntity.java').text = '''
+            package com.example.model;
+
+            import jakarta.persistence.Entity;
+            import jakarta.persistence.Id;
+            import jakarta.persistence.NamedQuery;
+
+            @Entity
+            @NamedQuery(name = "style", query = "select e from StyleEntity e where e.id = :bad_style")
+            public class StyleEntity {
+                @Id
+                private Long id;
+            }
+        '''.stripIndent()
+        File buildFile = new File(module, 'build.gradle')
+        buildFile << '''
+            persistence.main.linter {
+                ignoreWarnings = true
+                severityOverrides = ['JPA-Q001': 'INFO', 'JPA-Q002': 'ERROR']
+            }
+        '''.stripIndent()
+        String task = ':test-lint-persistence-module:lintNamedQueries'
+        File report = new File(module, 'build/reports/persistence/lintNamedQueries.sarif')
+        File json = new File(module, 'build/reports/persistence/lintNamedQueries-report.json')
+        def slurper = new JsonSlurper()
+
+        when:
+        def promoted = createRunner().withArguments(task, '--configuration-cache').buildAndFail()
+        def run = sarifRun(report)
+
+        then:
+        promoted.task(task).outcome == TaskOutcome.FAILED
+        slurper.parse(json).errorCount == 1
+        slurper.parse(json).warningCount == 0
+        run.tool.driver.rules*.id == ['JPA-Q001', 'JPA-Q002']
+        run.results.collectEntries { [(it.ruleId): it.level] } == ['JPA-Q001': 'note', 'JPA-Q002': 'error']
+        run.results.collectEntries { [(it.ruleId): it.locations[0].physicalLocation.artifactLocation.uri] } == [
+            'JPA-Q001': 'test-lint-persistence-module/src/main/java/com/example/model/InventoryItem.java',
+            'JPA-Q002': 'test-lint-persistence-module/src/main/java/com/example/model/StyleEntity.java'
+        ]
+
+        when:
+        buildFile << '''
+            persistence.main.linter {
+                ignoreWarnings = false
+                severity 'JPA-Q002', 'WARNING'
+            }
+        '''.stripIndent()
+        def downgraded = createRunner().withArguments(task, '--configuration-cache').build()
+
+        then:
+        downgraded.task(task).outcome == TaskOutcome.SUCCESS
+        slurper.parse(json).errorCount == 0
+        slurper.parse(json).warningCount == 1
+        sarifRun(report).results.collectEntries { [(it.ruleId): it.level] } == ['JPA-Q001': 'note', 'JPA-Q002': 'warning']
+    }
+
+    private static Map sarifRun(File report) {
+        def log = new JsonSlurper().parse(report)
+        assert log.'$schema' == 'https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json'
+        assert log.version == '2.1.0'
+        assert log.runs.size() == 1
+        assert log.runs[0].tool.driver.name == 'JPersist'
+        assert log.runs[0].results instanceof List
+        return log.runs[0]
     }
 
     private GradleRunner createRunner() {

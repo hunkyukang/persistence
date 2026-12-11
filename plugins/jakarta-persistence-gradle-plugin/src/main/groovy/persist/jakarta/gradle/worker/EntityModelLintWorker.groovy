@@ -16,7 +16,6 @@
 
 package persist.jakarta.gradle.worker
 
-import groovy.json.JsonOutput
 import org.gradle.api.GradleException
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.logging.Logger
@@ -104,6 +103,12 @@ interface EntityModelLintParameters extends WorkParameters {
      */
     RegularFileProperty getLintReportFile()
 
+    RegularFileProperty getSarifReportFile()
+
+    MapProperty<String, String> getSeverityOverrides()
+
+    MapProperty<String, String> getSourceUris()
+
 }
 
 /**
@@ -141,6 +146,9 @@ abstract class EntityModelLintWorker implements WorkAction<EntityModelLintParame
         List<String> entityClasses = parameters.discoveredEntityClasses.get()
         Map<String, Object> rawSettings = parameters.settings.getOrElse([:])
         File reportFile = parameters.lintReportFile.get().asFile
+        File sarifFile = parameters.sarifReportFile.get().asFile
+        Map<String, LintSeverity> overrides = LintReports.severityOverrides(parameters.severityOverrides.get())
+        Map<String, String> sourceUris = parameters.sourceUris.get()
 
         // Convert Map<String, Object> to Map<String, String> required by EntityModelLinterFactory
         Map<String, String> stringSettings = new LinkedHashMap<>()
@@ -161,9 +169,11 @@ abstract class EntityModelLintWorker implements WorkAction<EntityModelLintParame
             throw new GradleException("JPersist Entity Model Linter failed during initialization or analysis.", e)
         }
 
-        // Apply rule allow-list / ignore-list filters
-        List<LintDiagnostic> filteredDiagnostics = allDiagnostics.findAll { LintDiagnostic d ->
-            String normalizedRule = d.ruleId()?.trim()?.toUpperCase(Locale.ROOT)
+        List<LintDiagnostic> filteredDiagnostics = allDiagnostics.collect { LintDiagnostic d ->
+            LintSeverity severity = overrides.getOrDefault(LintReports.normalizeRuleId(d.ruleId()), d.severity())
+            new LintDiagnostic(severity, d.ruleId(), d.className(), d.attributeName(), d.message())
+        }.findAll { LintDiagnostic d ->
+            String normalizedRule = LintReports.normalizeRuleId(d.ruleId())
             if (!includedRules.isEmpty() && !includedRules.contains(normalizedRule)) {
                 return false
             }
@@ -215,8 +225,9 @@ abstract class EntityModelLintWorker implements WorkAction<EntityModelLintParame
                 ]
             }
         ]
-        reportFile.parentFile?.mkdirs()
-        reportFile.setText(JsonOutput.prettyPrint(JsonOutput.toJson(reportPayload)), 'UTF-8')
+        LintReports.write(reportFile, sarifFile, reportPayload, reportPayload.diagnostics.collect { Map diagnostic ->
+            LintReports.result(diagnostic, diagnostic.className as String, sourceUris)
+        })
 
         if (errorCount > 0) {
             String summary = "JPersist Entity Model Linter detected ${errorCount} error(s) and ${warningCount} warning(s)."

@@ -1,7 +1,6 @@
 package persist.jakarta.gradle.worker
 
 import groovy.io.FileType
-import groovy.json.JsonOutput
 import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
@@ -16,6 +15,7 @@ import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassVisitor
 import org.objectweb.asm.Opcodes
 import persist.jakarta.gradle.util.PersistenceServiceResolver
+import persistence.tools.LintSeverity
 import persistence.tools.NamedObjectDescriptor
 import persistence.tools.NamedObjectParser
 import persistence.tools.spi.NamedObjectParserFactory
@@ -81,6 +81,12 @@ interface LintNamedQueriesParameters extends WorkParameters {
      */
     RegularFileProperty getLintReportFile()
 
+    RegularFileProperty getSarifReportFile()
+
+    MapProperty<String, String> getSeverityOverrides()
+
+    MapProperty<String, String> getSourceUris()
+
 }
 
 /**
@@ -121,70 +127,96 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
         String jpaVersion = parameters.jpaVersion.get()
         boolean failOnError = parameters.failOnError.get()
         boolean ignoreWarnings = parameters.ignoreWarnings.get()
-        Map<String, Object> providerSettings = parameters.settings.getOrElse([:])
+        Map<String, Object> providerSettings = new LinkedHashMap<>(parameters.settings.getOrElse([:]))
+        Map<String, LintSeverity> overrides = LintReports.severityOverrides(parameters.severityOverrides.get())
+        Map<String, String> sourceUris = parameters.sourceUris.get()
         File reportFile = parameters.lintReportFile.get().asFile
+        File sarifFile = parameters.sarifReportFile.get().asFile
+
+        if (overrides.containsKey('JPA-Q001')) {
+            // Let the worker classify named query errors before Hibernate can fail during bootstrap.
+            providerSettings.putIfAbsent('hibernate.query.startup_check', false)
+        }
 
         Map<String, String> discoveredQueries = [:]
         Map<String, Map<String, Set<String>>> discoveredProcedures = [:]
         List<String> discoveredClasses = []
-        List<Map<String, Object>> diagnostics = []
+        Map<List<String>, String> declaringClasses = [:]
+        List<Map> diagnostics = []
 
-        // 1. ASM Bytecode Sweep Channel
         log.lifecycle("⏳ Performing complete structural sweep linter pass over: ${classesDir.name}...")
-        classesDir.traverse(type: FileType.FILES, nameFilter: ~/.*\.class$/) { File classFile ->
-            Helper.sweepClassFile(log, classFile, discoveredQueries, discoveredProcedures, discoveredClasses)
+        classesDir.traverse(type: FileType.FILES, nameFilter: ~/.*\.class$/, sort: { it.name }) { File classFile ->
+            Helper.sweepClassFile(log, classFile, discoveredQueries, discoveredProcedures, discoveredClasses, declaringClasses)
         }
 
         int totalObjects = discoveredQueries.size() + discoveredProcedures.size()
-
+        Exception setupFailure = null
         if (totalObjects == 0) {
             log.lifecycle("✅ No named metadata configurations declared in this source set. Pass complete.")
-            writeReport(reportFile, taskName, discoveredClasses.size(), 0, 0, 0, 0, diagnostics)
-            return
+        } else {
+            log.lifecycle("📊 Discovered ${totalObjects} static structural items to validate.")
+            try {
+                def factory = Helper.resolveParserFactory(jpaVersion)
+                factory.newNamedObjectParser(discoveredClasses, providerSettings).withCloseable { NamedObjectParser parser ->
+                    log.lifecycle("✅ In-memory verification metamodel generated successfully.")
+                    Helper.validateDiscoveredQueries(log, parser, discoveredQueries, diagnostics)
+                    Helper.validateDiscoveredStoredProcedures(log, parser, discoveredProcedures, diagnostics)
+                }
+            } catch (Exception e) {
+                setupFailure = e
+                log.error("❌ Critical: Metamodel initialization crash: " + e.getMessage())
+            }
         }
 
-        log.lifecycle("📊 Discovered ${totalObjects} static structural items to validate.")
-
-        int errorCount = 0
-        int warningCount = 0
-
-        // 2. SPI Parser Validation Pipeline
-        try {
-            def factory = Helper.resolveParserFactory(jpaVersion)
-
-            factory.newNamedObjectParser(discoveredClasses, providerSettings).withCloseable { NamedObjectParser namedObjectParser ->
-                log.lifecycle("✅ In-memory verification metamodel generated successfully.")
-
-                // 3a. Validate @NamedQuery definitions
-                int[] queryCounts = Helper.validateDiscoveredQueries(log, namedObjectParser, discoveredQueries, ignoreWarnings, diagnostics)
-                errorCount += queryCounts[0]
-                warningCount += queryCounts[1]
-
-                // 3b. Validate @NamedStoredProcedureQuery definitions
-                int[] procCounts = Helper.validateDiscoveredStoredProcedures(log, namedObjectParser, discoveredProcedures, ignoreWarnings, diagnostics)
-                errorCount += procCounts[0]
-                warningCount += procCounts[1]
+        diagnostics.each { Map diagnostic ->
+            String ruleId = diagnostic.ruleId
+            if (overrides.containsKey(ruleId)) {
+                diagnostic.severity = overrides[ruleId].name()
             }
-        } catch (Exception e) {
-            log.error("❌ Critical: Metamodel initialization crash: " + e.getMessage())
-            writeReport(reportFile, taskName, discoveredClasses.size(), discoveredQueries.size(), discoveredProcedures.size(), 1, warningCount, diagnostics)
+        }
+        if (ignoreWarnings) {
+            diagnostics = diagnostics.findAll { it.severity != 'WARNING' }
+        }
+
+        int errorCount = diagnostics.count { it.severity == 'ERROR' } + (setupFailure == null ? 0 : 1)
+        int warningCount = diagnostics.count { it.severity == 'WARNING' }
+        diagnostics.each { Map diagnostic ->
+            String location = "${diagnostic.kind} [${diagnostic.target}]"
+            switch (diagnostic.severity) {
+                case 'ERROR':
+                    log.error("   ❌ LINT ERROR in ${location}: ${diagnostic.message}")
+                    break
+                case 'WARNING':
+                    String label = diagnostic.ruleId == 'JPA-Q002' ? "LINTER STYLE WARNING [${diagnostic.target}]" : location
+                    log.warn("      ⚠️ ${label}: ${diagnostic.message}")
+                    break
+                case 'INFO':
+                    log.info("   ℹ️ ${location}: ${diagnostic.message}")
+                    break
+            }
+        }
+
+        Map report = [
+            taskName           : taskName,
+            inspectedClasses   : discoveredClasses.size(),
+            inspectedQueries   : discoveredQueries.size(),
+            inspectedProcedures: discoveredProcedures.size(),
+            errorCount         : errorCount,
+            warningCount       : warningCount,
+            diagnostics        : diagnostics.collect { it.findAll { key, value -> key != 'kind' } }
+        ]
+        List<Map> results = diagnostics.collect { Map diagnostic ->
+            String className = declaringClasses[[diagnostic.kind, diagnostic.target]]
+            LintReports.result(diagnostic, className, sourceUris)
+        }
+        LintReports.write(reportFile, sarifFile, report, results, setupFailure?.message ?: setupFailure?.toString())
+
+        if (setupFailure != null) {
             if (failOnError) {
-                throw new GradleException("JPersist Linter failed on setup configuration.", e)
+                throw new GradleException("JPersist Linter failed on setup configuration.", setupFailure)
             }
             return
         }
-
-        // 4. Write deterministic JSON diagnostic report
-        writeReport(
-            reportFile,
-            taskName,
-            discoveredClasses.size(),
-            discoveredQueries.size(),
-            discoveredProcedures.size(),
-            errorCount,
-            warningCount,
-            diagnostics
-        )
 
         if (errorCount > 0) {
             String summary = "JPersist Static Linter found ${errorCount} structural metadata error(s) and ${warningCount} warning(s)."
@@ -192,43 +224,9 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
                 throw new GradleException(summary)
             }
             log.warn("⚠️ ${summary} (failOnError=false)")
-        } else {
+        } else if (totalObjects > 0) {
             log.lifecycle("✅ All processed static metadata structures validated successfully!")
         }
-    }
-
-    /**
-     * Serializes the named query and stored procedure lint metrics and diagnostics
-     * into a pretty-printed UTF-8 JSON report file.
-     *
-     * @param reportFile          The destination JSON report file to write.
-     * @param taskName            The name of the executing Gradle task.
-     * @param inspectedClasses    The total number of discovered JPA entity classes.
-     * @param inspectedQueries    The total number of discovered {@code @NamedQuery} definitions.
-     * @param inspectedProcedures The total number of discovered {@code @NamedStoredProcedureQuery} definitions.
-     * @param errorCount          The total number of validation errors detected.
-     * @param warningCount        The total number of style warnings detected.
-     * @param diagnostics         The structured list of error and warning diagnostic entries.
-     */
-    private static void writeReport(File reportFile,
-                                    String taskName,
-                                    int inspectedClasses,
-                                    int inspectedQueries,
-                                    int inspectedProcedures,
-                                    int errorCount,
-                                    int warningCount,
-                                    List<Map<String, Object>> diagnostics) {
-        Map<String, Object> reportPayload = [
-            taskName           : taskName,
-            inspectedClasses   : inspectedClasses,
-            inspectedQueries   : inspectedQueries,
-            inspectedProcedures: inspectedProcedures,
-            errorCount         : errorCount,
-            warningCount       : warningCount,
-            diagnostics        : diagnostics
-        ]
-        reportFile.parentFile?.mkdirs()
-        reportFile.setText(JsonOutput.prettyPrint(JsonOutput.toJson(reportPayload)), 'UTF-8')
     }
 
     /**
@@ -257,6 +255,7 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
 
         /** Collected fully qualified entity class names discovered during the scan. */
         private final List<String> classes
+        private final Map<List<String>, String> declaringClasses
 
         private String currentClassName
 
@@ -266,14 +265,17 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
          * @param queries    The mutable map to populate with discovered named queries.
          * @param procedures The mutable map to populate with discovered stored procedures.
          * @param classes    The mutable list to populate with discovered class names.
+         * @param declaringClasses The class declaring each named query or procedure.
          */
         ComprehensiveMetadataScanner(Map<String, String> queries,
                                      Map<String, Map<String, Set<String>>> procedures,
-                                     List<String> classes) {
+                                     List<String> classes,
+                                     Map<List<String>, String> declaringClasses) {
             super(Opcodes.ASM9)
             this.queries = queries
             this.procedures = procedures
             this.classes = classes
+            this.declaringClasses = declaringClasses
         }
 
         /** {@inheritDoc} */
@@ -290,10 +292,16 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
                 classes.add(currentClassName)
             }
             if (descriptor in ['Ljakarta/persistence/NamedQuery;', 'Ljavax/persistence/NamedQuery;']) {
-                return new NamedQueryDataExtractor(queries)
+                return new NamedQueryDataExtractor({ String name, String query ->
+                    queries[name] = query
+                    declaringClasses[['Query', name]] = currentClassName
+                })
             }
             if (descriptor in ['Ljakarta/persistence/NamedStoredProcedureQuery;', 'Ljavax/persistence/NamedStoredProcedureQuery;']) {
-                return new StoredProcedureDataExtractor(procedures)
+                return new StoredProcedureDataExtractor({ String name, Map<String, Set<String>> procedure ->
+                    procedures[name] = procedure
+                    declaringClasses[['Stored Procedure', name]] = currentClassName
+                })
             }
             return null
         }
@@ -307,7 +315,7 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
     private static class NamedQueryDataExtractor extends AnnotationVisitor {
 
         /** The target map where the extracted query name and JPQL string are stored. */
-        private final Map<String, String> registry
+        private final Closure register
 
         /** The annotation's {@code name} attribute value. */
         private String name = ""
@@ -318,11 +326,11 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
         /**
          * Creates a new extractor writing results into the given registry map.
          *
-         * @param registry The mutable map to populate with the extracted query entry.
+         * @param register Receives the query name and JPQL string.
          */
-        NamedQueryDataExtractor(Map<String, String> registry) {
+        NamedQueryDataExtractor(Closure register) {
             super(Opcodes.ASM9)
-            this.registry = registry
+            this.register = register
         }
 
         /** {@inheritDoc} */
@@ -335,7 +343,7 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
         /** {@inheritDoc} */
         @Override
         void visitEnd() {
-            if (name && query) registry.put(name, query)
+            if (name && query) register.call(name, query)
         }
 
     }
@@ -348,7 +356,7 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
     private static class StoredProcedureDataExtractor extends AnnotationVisitor {
 
         /** The target map where extracted procedure metadata is stored. */
-        private final Map<String, Map<String, Set<String>>> registry
+        private final Closure register
 
         /** The annotation's {@code name} attribute value. */
         private String name = ""
@@ -362,11 +370,11 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
         /**
          * Creates a new extractor writing results into the given registry map.
          *
-         * @param registry The mutable map to populate with the extracted procedure entry.
+         * @param register Receives the annotation name and procedure metadata.
          */
-        StoredProcedureDataExtractor(Map<String, Map<String, Set<String>>> registry) {
+        StoredProcedureDataExtractor(Closure register) {
             super(Opcodes.ASM9)
-            this.registry = registry
+            this.register = register
         }
 
         /** {@inheritDoc} */
@@ -399,7 +407,7 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
         @Override
         void visitEnd() {
             if (name && procedureName) {
-                registry.put(name, [(procedureName): parameterNames])
+                register.call(name, [(procedureName): parameterNames])
             }
         }
 
@@ -421,128 +429,59 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
             return PersistenceServiceResolver.resolvePersistenceServiceProvider(jpaVersion, NamedObjectParserFactory)
         }
 
-        /**
-         * Validates all discovered {@code @NamedQuery} definitions against the
-         * ANTLR4-based JPQL/HQL parser and checks parameter naming conventions.
-         *
-         * @param log               The Gradle logger instance for reporting diagnostics.
-         * @param parser            The SPI-loaded named object parser instance.
-         * @param discoveredQueries The map of query name to JPQL/HQL string.
-         * @param ignoreWarnings    Whether to suppress style warning diagnostics.
-         * @param diagnostics       The mutable list collecting structured diagnostic entries.
-         * @return An {@code int[]} array of {@code [errorCount, warningCount]}.
-         */
-        private static int[] validateDiscoveredQueries(Logger log,
-                                                       NamedObjectParser parser,
-                                                       Map<String, String> discoveredQueries,
-                                                       boolean ignoreWarnings,
-                                                       List<Map<String, Object>> diagnostics) {
-            int errorCount = 0
-            int warningCount = 0
-
-            if (!discoveredQueries.isEmpty()) {
-                log.lifecycle("⏳ Driving native ANTLR4 query semantic validation sweep...")
-                discoveredQueries.each { String name, String queryString ->
-                    try {
-                        NamedObjectDescriptor descriptor = parser.parseQuery(name, queryString)
-                        log.lifecycle("   ✅ Query '${name}' passed semantic compilation checks.")
-
-                        if (!ignoreWarnings && descriptor.namedParameters() != null) {
-                            descriptor.namedParameters().each { String param ->
-                                if (!isCamelCase(param)) {
-                                    warningCount++
-                                    String msg = "Parameter ':${param}' breaks strict camelCase style conventions."
-                                    log.warn("      ⚠️ LINTER STYLE WARNING [${name}]: ${msg}")
-                                    diagnostics.add([
-                                        severity : 'WARNING',
-                                        ruleId   : 'JPA-Q002',
-                                        target   : name,
-                                        parameter: param,
-                                        message  : msg
-                                    ])
-                                }
-                            }
-                        }
-                    } catch (Exception e) {
-                        errorCount++
-                        Throwable cause = e.getCause() ?: e
-                        String msg = cause.getMessage() ?: cause.toString()
-                        log.error("   ❌ LINT ERROR in Query [${name}]: ${msg}")
-                        diagnostics.add([
-                            severity : 'ERROR',
-                            ruleId   : 'JPA-Q001',
-                            target   : name,
-                            parameter: null,
-                            message  : msg
-                        ])
-                    }
-                }
+        private static void validateDiscoveredQueries(Logger log,
+                                                      NamedObjectParser parser,
+                                                      Map<String, String> discoveredQueries,
+                                                      List<Map> diagnostics) {
+            if (discoveredQueries.isEmpty()) {
+                return
             }
 
-            return [errorCount, warningCount] as int[]
+            log.lifecycle("⏳ Driving native ANTLR4 query semantic validation sweep...")
+            discoveredQueries.each { String name, String queryString ->
+                try {
+                    NamedObjectDescriptor descriptor = parser.parseQuery(name, queryString)
+                    log.lifecycle("   ✅ Query '${name}' passed semantic compilation checks.")
+                    checkParameterNames(diagnostics, 'Query', name, descriptor.namedParameters())
+                } catch (Exception e) {
+                    Throwable cause = e.getCause() ?: e
+                    diagnostics.add([severity: 'ERROR', ruleId: 'JPA-Q001', kind: 'Query',
+                                     target: name, parameter: null, message: cause.message ?: cause.toString()])
+                }
+            }
         }
 
-        /**
-         * Validates all discovered {@code @NamedStoredProcedureQuery} definitions
-         * and checks parameter naming conventions against strict camelCase rules.
-         *
-         * @param log                  The Gradle logger instance for reporting diagnostics.
-         * @param parser               The SPI-loaded named object parser instance.
-         * @param discoveredProcedures The map of procedure annotation name to procedure metadata.
-         * @param ignoreWarnings       Whether to suppress style warning diagnostics.
-         * @param diagnostics          The mutable list collecting structured diagnostic entries.
-         * @return An {@code int[]} array of {@code [errorCount, warningCount]}.
-         */
-        private static int[] validateDiscoveredStoredProcedures(Logger log,
-                                                                NamedObjectParser parser,
-                                                                Map<String, Map<String, Set<String>>> discoveredProcedures,
-                                                                boolean ignoreWarnings,
-                                                                List<Map<String, Object>> diagnostics) {
-            int errorCount = 0
-            int warningCount = 0
+        private static void validateDiscoveredStoredProcedures(Logger log,
+                                                               NamedObjectParser parser,
+                                                               Map<String, Map<String, Set<String>>> discoveredProcedures,
+                                                               List<Map> diagnostics) {
+            if (discoveredProcedures.isEmpty()) {
+                return
+            }
 
-            if (!discoveredProcedures.isEmpty()) {
-                log.lifecycle("⏳ Running parameters governance lint checks over named stored procedures...")
-                discoveredProcedures.each { String name, Map<String, Set<String>> procedureMap ->
-                    procedureMap.each { String procedureName, Set<String> asmCapturedParams ->
-                        try {
-                            parser.parseStoredProcedure(name, procedureName, asmCapturedParams)
-                            log.lifecycle("   ✅ Stored Procedure '${name}' [${procedureName}] metadata structural paths validated.")
-
-                            Set<String> verifiedAsmParams = asmCapturedParams ?: ([] as Set<String>)
-                            if (!ignoreWarnings && !verifiedAsmParams.isEmpty()) {
-                                verifiedAsmParams.each { String param ->
-                                    if (!isCamelCase(param)) {
-                                        warningCount++
-                                        String msg = "Parameter ':${param}' breaks strict camelCase style conventions."
-                                        log.warn("      ⚠️ LINTER STYLE WARNING [${name}]: ${msg}")
-                                        diagnostics.add([
-                                            severity : 'WARNING',
-                                            ruleId   : 'JPA-Q002',
-                                            target   : name,
-                                            parameter: param,
-                                            message  : msg
-                                        ])
-                                    }
-                                }
-                            }
-                        } catch (Exception e) {
-                            errorCount++
-                            String msg = e.getMessage() ?: e.toString()
-                            log.error("   ❌ LINT ERROR in Stored Procedure [${name}]: ${msg}")
-                            diagnostics.add([
-                                severity : 'ERROR',
-                                ruleId   : 'JPA-Q001',
-                                target   : name,
-                                parameter: null,
-                                message  : msg
-                            ])
-                        }
+            log.lifecycle("⏳ Running parameters governance lint checks over named stored procedures...")
+            discoveredProcedures.each { String name, Map<String, Set<String>> procedureMap ->
+                procedureMap.each { String procedureName, Set<String> params ->
+                    try {
+                        parser.parseStoredProcedure(name, procedureName, params)
+                        log.lifecycle("   ✅ Stored Procedure '${name}' [${procedureName}] metadata structural paths validated.")
+                        checkParameterNames(diagnostics, 'Stored Procedure', name, params)
+                    } catch (Exception e) {
+                        diagnostics.add([severity: 'ERROR', ruleId: 'JPA-Q001', kind: 'Stored Procedure',
+                                         target: name, parameter: null, message: e.message ?: e.toString()])
                     }
                 }
             }
+        }
 
-            return [errorCount, warningCount] as int[]
+        private static void checkParameterNames(List<Map> diagnostics, String kind, String name, Set<String> params) {
+            params?.each { String param ->
+                if (!isCamelCase(param)) {
+                    diagnostics.add([severity: 'WARNING', ruleId: 'JPA-Q002', kind: kind,
+                                     target: name, parameter: param,
+                                     message: "Parameter ':${param}' breaks strict camelCase style conventions."])
+                }
+            }
         }
 
         /**
@@ -559,11 +498,12 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
                                            File classFile,
                                            Map<String, String> queries,
                                            Map<String, Map<String, Set<String>>> procedures,
-                                           List<String> classes) {
+                                           List<String> classes,
+                                           Map<List<String>, String> declaringClasses) {
             classFile.withInputStream { is ->
                 try {
                     ClassReader reader = new ClassReader(is)
-                    reader.accept(new ComprehensiveMetadataScanner(queries, procedures, classes),
+                    reader.accept(new ComprehensiveMetadataScanner(queries, procedures, classes, declaringClasses),
                         ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
                 } catch (Exception e) {
                     log.warn("⚠️ Warning: Failed to sweep class file metrics for ${classFile.name}: ${e.message}")

@@ -113,6 +113,15 @@ abstract class LintEntityModel extends DefaultTask {
     @Input
     abstract MapProperty<String, Object> getSettings()
 
+    /** Per-rule diagnostic severity overrides. */
+    @Input
+    @Optional
+    abstract MapProperty<String, String> getSeverityOverrides()
+
+    /** Maps source names relative to their source roots to repository-relative URIs. */
+    @Input
+    abstract MapProperty<String, String> getSourceUris()
+
     /**
      * The input source directory holding the compiled Java entity class files.
      *
@@ -138,6 +147,10 @@ abstract class LintEntityModel extends DefaultTask {
      */
     @OutputFile
     abstract RegularFileProperty getLintReportFile()
+
+    /** The SARIF diagnostic report destination. */
+    @OutputFile
+    abstract RegularFileProperty getSarifReportFile()
 
     /**
      * The injected Gradle worker executor used to submit isolated linter work actions.
@@ -165,6 +178,9 @@ abstract class LintEntityModel extends DefaultTask {
         List<String> entities = getDiscoveredEntityClasses().getOrElse([])
         Map<String, Object> providerSettings = getSettings().getOrElse([:])
         File reportOutput = getLintReportFile().get().asFile
+        File sarifOutput = getSarifReportFile().get().asFile
+        Map<String, String> overrides = getSeverityOverrides().getOrElse([:])
+        Map<String, String> sources = getSourceUris().get()
 
         def workQueue = JPMSWorkerSupport.createWorkQueue(
             getWorkerExecutor(),
@@ -184,6 +200,9 @@ abstract class LintEntityModel extends DefaultTask {
             params.discoveredEntityClasses.set(entities)
             params.settings.set(providerSettings)
             params.lintReportFile.set(reportOutput)
+            params.sarifReportFile.set(sarifOutput)
+            params.severityOverrides.set(overrides)
+            params.sourceUris.set(sources)
         }
     }
 

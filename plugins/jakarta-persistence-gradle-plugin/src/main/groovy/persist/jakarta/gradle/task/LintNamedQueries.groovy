@@ -1,6 +1,5 @@
 package persist.jakarta.gradle.task
 
-import groovy.json.JsonOutput
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
@@ -63,6 +62,15 @@ abstract class LintNamedQueries extends DefaultTask {
     @Optional
     abstract MapProperty<String, Object> getSettings()
 
+    /** Per-rule diagnostic severity overrides. */
+    @Input
+    @Optional
+    abstract MapProperty<String, String> getSeverityOverrides()
+
+    /** Maps source names relative to their source roots to repository-relative URIs. */
+    @Input
+    abstract MapProperty<String, String> getSourceUris()
+
     /**
      * The input source directory holding the compiled Java class files to be scanned via ASM.
      *
@@ -90,6 +98,10 @@ abstract class LintNamedQueries extends DefaultTask {
     @OutputFile
     abstract RegularFileProperty getLintReportFile()
 
+    /** The SARIF diagnostic report destination. */
+    @OutputFile
+    abstract RegularFileProperty getSarifReportFile()
+
     /** The Gradle worker executor used to submit isolated linter work actions. */
     @Inject
     abstract WorkerExecutor getWorkerExecutor()
@@ -108,6 +120,9 @@ abstract class LintNamedQueries extends DefaultTask {
         boolean skipWarnings = ignoreWarnings.get()
         String version = jpaVersion.get()
         File reportOutput = getLintReportFile().get().asFile
+        File sarifOutput = getSarifReportFile().get().asFile
+        Map<String, String> overrides = getSeverityOverrides().getOrElse([:])
+        Map<String, String> sources = getSourceUris().get()
 
         // Submit execution payload via JPMS process isolation or standard ClassLoader isolation
         def workQueue = JPMSWorkerSupport.createWorkQueue(
@@ -126,6 +141,9 @@ abstract class LintNamedQueries extends DefaultTask {
             params.settings.set(providerSettings)
             params.jpaVersion.set(version)
             params.lintReportFile.set(reportOutput)
+            params.sarifReportFile.set(sarifOutput)
+            params.severityOverrides.set(overrides)
+            params.sourceUris.set(sources)
         }
     }
 

@@ -550,6 +550,7 @@ class JakartaPersistencePlugin implements Plugin<Project> {
             // Sync structural configuration boundaries from our new LinterExtension block
             task.failOnError.set(extension.linter.failOnError)
             task.ignoreWarnings.set(extension.linter.ignoreWarnings)
+            task.severityOverrides.set(extension.linter.severityOverrides)
             task.settings.set(extension.linter.settings)
 
             // Target the sourceSet's standard compiled classes output directory (post-weaving/enhancement)
@@ -565,11 +566,32 @@ class JakartaPersistencePlugin implements Plugin<Project> {
 
             // Automatically routes the JSON report file output to the standard build reports layout
             task.lintReportFile.set(project.layout.buildDirectory.file("reports/persistence/${linterTaskName}-report.json"))
+            task.sarifReportFile.set(project.layout.buildDirectory.file("reports/persistence/${linterTaskName}.sarif".toString()))
+            task.sourceUris.set(lintSourceUris(project, sourceSet))
         }
 
         // Link the linter task straight into Gradle's native check lifecycle
         project.tasks.named(LifecycleBasePlugin.CHECK_TASK_NAME) { checkTask ->
             checkTask.dependsOn(linterTaskName)
+        }
+    }
+
+    private static Provider<Map<String, String>> lintSourceUris(Project project, SourceSet sourceSet) {
+        def rootDir = project.rootProject.layout.projectDirectory.asFile.toPath()
+        def buildDir = project.layout.buildDirectory.get().asFile.toPath()
+        def javaSources = sourceSet.java
+        project.providers.provider {
+            Map<String, String> uris = new TreeMap<>()
+            javaSources.visit { details ->
+                def source = details.file.toPath()
+                if (!details.directory && source.startsWith(rootDir) && !source.startsWith(buildDir)) {
+                    String relativePath = rootDir.relativize(source).toString().replace(File.separator, '/')
+                    String uri = new URI(null, null, relativePath, null).toASCIIString()
+                    String sourceName = details.relativePath.pathString
+                    uris.merge(sourceName, uri) { left, right -> [left, right].min() }
+                }
+            }
+            return uris
         }
     }
 
@@ -765,12 +787,15 @@ class JakartaPersistencePlugin implements Plugin<Project> {
             task.jpaVersion.set(extension.version)
             task.failOnError.set(extension.linter.failOnError)
             task.ignoreWarnings.set(extension.linter.ignoreWarnings)
+            task.severityOverrides.set(extension.linter.severityOverrides)
             task.includedRules.set(extension.linter.includedRules)
             task.excludedRules.set(extension.linter.excludedRules)
             task.discoveredEntityClasses.set(discoveredClassesProvider)
             task.settings.set(extension.linter.settings)
             task.classesDir.set(sourceSet.java.destinationDirectory)
             task.lintReportFile.set(project.layout.buildDirectory.file("reports/persistence/${taskName}-report.json"))
+            task.sarifReportFile.set(project.layout.buildDirectory.file("reports/persistence/${taskName}.sarif".toString()))
+            task.sourceUris.set(lintSourceUris(project, sourceSet))
 
             task.classpath.from(sourceSet.output.classesDirs)
             task.classpath.from(project.configurations.named(sourceSet.compileClasspathConfigurationName))
