@@ -1076,7 +1076,8 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         run.tool.driver.rules*.id == ['JPA002', 'JPA004']
         run.results.collectEntries { [(it.ruleId): it.level] } == ['JPA002': 'note', 'JPA004': 'error']
         run.results.every {
-            it.message.text && it.locations[0].physicalLocation.artifactLocation.uri ==
+            it.message == [text: 'JPersist linter reported a diagnostic.'] &&
+                it.locations[0].physicalLocation.artifactLocation.uri ==
                 'test-lint-valid-persistence-module/src/main/java/com/example/model/SarifEntity.java'
         }
 
@@ -1100,6 +1101,8 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
     def "should use effective named query severities for reports and build failure"() {
         given:
         File module = testProjectDir.resolve('test-lint-persistence-module').toFile()
+        File inventory = new File(module, 'src/main/java/com/example/model/InventoryItem.java')
+        inventory.text = inventory.text.replace('i.itemCode = :code', "i.sku = 'sarif-private-literal')")
         new File(module, 'src/main/java/com/example/model/StyleEntity.java').text = '''
             package com.example.model;
 
@@ -1134,8 +1137,10 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         promoted.task(task).outcome == TaskOutcome.FAILED
         slurper.parse(json).errorCount == 1
         slurper.parse(json).warningCount == 0
+        slurper.parse(json).diagnostics.find { it.ruleId == 'JPA-Q001' }.message.contains('sarif-private-literal')
         run.tool.driver.rules*.id == ['JPA-Q001', 'JPA-Q002']
         run.results.collectEntries { [(it.ruleId): it.level] } == ['JPA-Q001': 'note', 'JPA-Q002': 'error']
+        run.results.every { it.message == [text: 'JPersist linter reported a diagnostic.'] }
         run.results.collectEntries { [(it.ruleId): it.locations[0].physicalLocation.artifactLocation.uri] } == [
             'JPA-Q001': 'test-lint-persistence-module/src/main/java/com/example/model/InventoryItem.java',
             'JPA-Q002': 'test-lint-persistence-module/src/main/java/com/example/model/StyleEntity.java'
@@ -1155,6 +1160,30 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         slurper.parse(json).errorCount == 0
         slurper.parse(json).warningCount == 1
         sarifRun(report).results.collectEntries { [(it.ruleId): it.level] } == ['JPA-Q001': 'note', 'JPA-Q002': 'warning']
+    }
+
+    def "should omit named query setup exception details from SARIF"() {
+        given:
+        File module = testProjectDir.resolve('test-lint-persistence-module').toFile()
+        new File(module, 'build.gradle') << '''
+            persistence.main.linter {
+                settings.put('hibernate.dialect', '/private/sarif-fixture/ExampleDialect')
+            }
+        '''.stripIndent()
+        String task = ':test-lint-persistence-module:lintNamedQueries'
+        File report = new File(module, 'build/reports/persistence/lintNamedQueries.sarif')
+
+        when:
+        def failed = createRunner().withArguments(task, '--configuration-cache').buildAndFail()
+
+        then:
+        failed.task(task).outcome == TaskOutcome.FAILED
+        failed.output.contains('/private/sarif-fixture/ExampleDialect')
+        def run = sarifRun(report)
+        run.results.isEmpty()
+        run.invocations == [[executionSuccessful: false, toolExecutionNotifications: [
+            [level: 'error', message: [text: 'JPersist named query linter failed during setup.']]
+        ]]]
     }
 
     private static Map sarifRun(File report) {

@@ -37,7 +37,7 @@ final class LintReports {
         ruleId?.trim()?.toUpperCase(Locale.ROOT)
     }
 
-    static void write(File jsonFile, File sarifFile, Map report, List<Map> results, String failure = null) {
+    static void write(File jsonFile, File sarifFile, Map report, List<Map> results, boolean setupFailed = false) {
         writeJson(jsonFile, report)
 
         List<String> ruleIds = results.collect { it.ruleId }.findAll().toSorted().unique()
@@ -45,9 +45,9 @@ final class LintReports {
             tool: [driver: [name: 'JPersist', rules: ruleIds.collect { [id: it] }]],
             results: results.toSorted { Map result -> JsonOutput.toJson(result) }
         ]
-        if (failure != null) {
+        if (setupFailed) {
             run.invocations = [[executionSuccessful: false, toolExecutionNotifications: [
-                [level: 'error', message: [text: failure]]
+                [level: 'error', message: [text: 'JPersist named query linter failed during setup.']]
             ]]]
         }
         writeJson(sarifFile, [
@@ -61,8 +61,7 @@ final class LintReports {
         String level = diagnostic.severity == 'INFO' ? 'note' : diagnostic.severity.toLowerCase(Locale.ROOT)
         String member = diagnostic.attributeName ?: diagnostic.target
         String label = member && className ? "${className}#${member}" : (member ?: className)
-        String message = label ? "${label}: ${diagnostic.message}" : diagnostic.message
-        Map result = [level: level, message: [text: message]]
+        Map result = [level: level, message: [text: 'JPersist linter reported a diagnostic.']]
         if (diagnostic.ruleId) {
             result.ruleId = diagnostic.ruleId
         }

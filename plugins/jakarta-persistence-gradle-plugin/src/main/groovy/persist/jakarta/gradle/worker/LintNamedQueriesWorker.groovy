@@ -209,7 +209,7 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
             String className = declaringClasses[[diagnostic.kind, diagnostic.target]]
             LintReports.result(diagnostic, className, sourceUris)
         }
-        LintReports.write(reportFile, sarifFile, report, results, setupFailure?.message ?: setupFailure?.toString())
+        LintReports.write(reportFile, sarifFile, report, results, setupFailure != null)
 
         if (setupFailure != null) {
             if (failOnError) {
