@@ -1108,10 +1108,19 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
 
             import jakarta.persistence.Entity;
             import jakarta.persistence.Id;
+            import jakarta.persistence.NamedQueries;
             import jakarta.persistence.NamedQuery;
+            import jakarta.persistence.NamedStoredProcedureQuery;
+            import jakarta.persistence.StoredProcedureParameter;
 
             @Entity
-            @NamedQuery(name = "style", query = "select e from StyleEntity e where e.id = :bad_style")
+            @NamedQueries({
+                @NamedQuery(name = "sarif-private-style-query", query = "select e from StyleEntity e where e.id = :bad_style"),
+                @NamedQuery(name = "sarif-private-nested-query", query = "select e from StyleEntity e where e.missing = 1")
+            })
+            @NamedStoredProcedureQuery(name = "sarif-private-procedure-query",
+                procedureName = "sarif-private-procedure",
+                parameters = @StoredProcedureParameter(name = "bad_param", type = Long.class))
             public class StyleEntity {
                 @Id
                 private Long id;
@@ -1135,16 +1144,24 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
 
         then:
         promoted.task(task).outcome == TaskOutcome.FAILED
-        slurper.parse(json).errorCount == 1
-        slurper.parse(json).warningCount == 0
-        slurper.parse(json).diagnostics.find { it.ruleId == 'JPA-Q001' }.message.contains('sarif-private-literal')
+        def jsonReport = slurper.parse(json)
+        jsonReport.errorCount == 2
+        jsonReport.warningCount == 0
+        jsonReport.diagnostics.find { it.target == 'InventoryItem.findByInvalidProperty' }.message.contains('sarif-private-literal')
+        jsonReport.diagnostics.find { it.target == 'sarif-private-nested-query' }.ruleId == 'JPA-Q001'
+        jsonReport.diagnostics.find { it.target == 'sarif-private-procedure-query' }.ruleId == 'JPA-Q002'
         run.tool.driver.rules*.id == ['JPA-Q001', 'JPA-Q002']
-        run.results.collectEntries { [(it.ruleId): it.level] } == ['JPA-Q001': 'note', 'JPA-Q002': 'error']
+        run.results.count { it.ruleId == 'JPA-Q001' && it.level == 'note' } == 2
+        run.results.count { it.ruleId == 'JPA-Q002' && it.level == 'error' } == 2
         run.results.every { it.message == [text: 'JPersist linter reported a diagnostic.'] }
-        run.results.collectEntries { [(it.ruleId): it.locations[0].physicalLocation.artifactLocation.uri] } == [
-            'JPA-Q001': 'test-lint-persistence-module/src/main/java/com/example/model/InventoryItem.java',
-            'JPA-Q002': 'test-lint-persistence-module/src/main/java/com/example/model/StyleEntity.java'
+        !report.getText('UTF-8').contains('sarif-private-')
+        !report.getText('UTF-8').contains('InventoryItem.findByInvalidProperty')
+        def locations = run.results.collect { it.locations[0].physicalLocation }
+        locations.collect { it.artifactLocation.uri }.unique().sort() == [
+            'test-lint-persistence-module/src/main/java/com/example/model/InventoryItem.java',
+            'test-lint-persistence-module/src/main/java/com/example/model/StyleEntity.java'
         ]
+        locations.every { it.region.startLine > 0 }
 
         when:
         buildFile << '''
@@ -1158,8 +1175,9 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         then:
         downgraded.task(task).outcome == TaskOutcome.SUCCESS
         slurper.parse(json).errorCount == 0
-        slurper.parse(json).warningCount == 1
-        sarifRun(report).results.collectEntries { [(it.ruleId): it.level] } == ['JPA-Q001': 'note', 'JPA-Q002': 'warning']
+        slurper.parse(json).warningCount == 2
+        sarifRun(report).results.count { it.ruleId == 'JPA-Q001' && it.level == 'note' } == 2
+        sarifRun(report).results.count { it.ruleId == 'JPA-Q002' && it.level == 'warning' } == 2
     }
 
     def "should omit named query setup exception details from SARIF"() {
@@ -1179,11 +1197,90 @@ class JakartaPersistencePluginFunctionalSpec extends Specification {
         then:
         failed.task(task).outcome == TaskOutcome.FAILED
         failed.output.contains('/private/sarif-fixture/ExampleDialect')
+        new JsonSlurper().parse(new File(module, 'build/reports/persistence/lintNamedQueries-report.json'))
+            .setupError.contains('/private/sarif-fixture/ExampleDialect')
+        !report.getText('UTF-8').contains('/private/sarif-fixture/ExampleDialect')
         def run = sarifRun(report)
         run.results.isEmpty()
         run.invocations == [[executionSuccessful: false, toolExecutionNotifications: [
             [level: 'error', message: [text: 'JPersist named query linter failed during setup.']]
         ]]]
+    }
+
+    def "should keep SARIF safe when a setup failure shares the JSON output file"() {
+        given:
+        File module = testProjectDir.resolve('test-lint-persistence-module').toFile()
+        new File(module, 'build.gradle') << '''
+            persistence.main.linter {
+                settings.put('hibernate.dialect', '/private/sarif-collision/ExampleDialect')
+            }
+            tasks.named('lintNamedQueries') {
+                lintReportFile.set(layout.buildDirectory.file('reports/persistence/lintNamedQueries.sarif'))
+            }
+        '''.stripIndent()
+        String task = ':test-lint-persistence-module:lintNamedQueries'
+        File report = new File(module, 'build/reports/persistence/lintNamedQueries.sarif')
+
+        when:
+        def failed = createRunner().withArguments(task).buildAndFail()
+
+        then:
+        failed.task(task).outcome == TaskOutcome.FAILED
+        failed.output.contains('JPersist JSON and SARIF reports must use different files.')
+        !report.getText('UTF-8').contains('/private/sarif-collision/ExampleDialect')
+        sarifRun(report).invocations[0].toolExecutionNotifications == [
+            [level: 'error', message: [text: 'JPersist named query linter failed during setup.']]
+        ]
+    }
+
+    def "should report Hibernate startup errors for a named query inherited from a dependency"() {
+        given:
+        File module = testProjectDir.resolve('test-lint-persistence-module').toFile()
+        File model = new File(module, 'src/main/java/com/example/model/InventoryItem.java')
+        model.text = '''
+            package com.example.model;
+            import jakarta.persistence.Entity;
+            import jakarta.persistence.Id;
+            import com.example.entity.ExternalMetadata;
+
+            @Entity
+            public class InventoryItem extends ExternalMetadata {
+                @Id private Long id;
+            }
+        '''.stripIndent()
+        testProjectDir.resolve('common-persistence-module/src/main/java/com/example/entity/ExternalMetadata.java').toFile().text = '''
+            package com.example.entity;
+            import jakarta.persistence.MappedSuperclass;
+            import jakarta.persistence.NamedQueries;
+            import jakarta.persistence.NamedQuery;
+
+            @MappedSuperclass
+            @NamedQueries(@NamedQuery(name = "sarif-private-external-query",
+                query = "select e from InventoryItem e where e.externalMissing = 1"))
+            public class ExternalMetadata {}
+        '''.stripIndent()
+        new File(module, 'build.gradle') << '''
+            dependencies {
+                implementation project(':common-persistence-module')
+            }
+            persistence.main.linter.severity('JPA-Q001', 'INFO')
+        '''.stripIndent()
+        String task = ':test-lint-persistence-module:lintNamedQueries'
+        File report = new File(module, 'build/reports/persistence/lintNamedQueries.sarif')
+        File json = new File(module, 'build/reports/persistence/lintNamedQueries-report.json')
+
+        when:
+        def build = createRunner().withArguments(task).build()
+
+        then:
+        build.task(task).outcome == TaskOutcome.SUCCESS
+        def jsonReport = new JsonSlurper().parse(json)
+        jsonReport.inspectedQueries == 0
+        jsonReport.diagnostics*.target == ['sarif-private-external-query']
+        jsonReport.diagnostics[0].message.contains('externalMissing')
+        sarifRun(report).results == [
+            [ruleId: 'JPA-Q001', level: 'note', message: [text: 'JPersist linter reported a diagnostic.']]
+        ]
     }
 
     private static Map sarifRun(File report) {

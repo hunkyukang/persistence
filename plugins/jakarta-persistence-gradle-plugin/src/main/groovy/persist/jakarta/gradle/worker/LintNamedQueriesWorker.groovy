@@ -13,6 +13,8 @@ import org.gradle.workers.WorkParameters
 import org.objectweb.asm.AnnotationVisitor
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.Label
+import org.objectweb.asm.MethodVisitor
 import org.objectweb.asm.Opcodes
 import persist.jakarta.gradle.util.PersistenceServiceResolver
 import persistence.tools.LintSeverity
@@ -133,31 +135,28 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
         File reportFile = parameters.lintReportFile.get().asFile
         File sarifFile = parameters.sarifReportFile.get().asFile
 
-        if (overrides.containsKey('JPA-Q001')) {
-            // Let the worker classify named query errors before Hibernate can fail during bootstrap.
-            providerSettings.putIfAbsent('hibernate.query.startup_check', false)
-        }
-
         Map<String, String> discoveredQueries = [:]
         Map<String, Map<String, Set<String>>> discoveredProcedures = [:]
         List<String> discoveredClasses = []
         Map<List<String>, String> declaringClasses = [:]
+        Map<String, Integer> sourceLines = [:]
         List<Map> diagnostics = []
 
         log.lifecycle("⏳ Performing complete structural sweep linter pass over: ${classesDir.name}...")
         classesDir.traverse(type: FileType.FILES, nameFilter: ~/.*\.class$/, sort: { it.name }) { File classFile ->
-            Helper.sweepClassFile(log, classFile, discoveredQueries, discoveredProcedures, discoveredClasses, declaringClasses)
+            Helper.sweepClassFile(log, classFile, discoveredQueries, discoveredProcedures, discoveredClasses, declaringClasses, sourceLines)
         }
 
         int totalObjects = discoveredQueries.size() + discoveredProcedures.size()
         Exception setupFailure = null
-        if (totalObjects == 0) {
+        if (totalObjects == 0 && (!overrides.containsKey('JPA-Q001') || discoveredClasses.isEmpty())) {
             log.lifecycle("✅ No named metadata configurations declared in this source set. Pass complete.")
         } else {
             log.lifecycle("📊 Discovered ${totalObjects} static structural items to validate.")
             try {
                 def factory = Helper.resolveParserFactory(jpaVersion)
-                factory.newNamedObjectParser(discoveredClasses, providerSettings).withCloseable { NamedObjectParser parser ->
+                Helper.openParser(factory, discoveredClasses, providerSettings, overrides.containsKey('JPA-Q001'),
+                    diagnostics).withCloseable { NamedObjectParser parser ->
                     log.lifecycle("✅ In-memory verification metamodel generated successfully.")
                     Helper.validateDiscoveredQueries(log, parser, discoveredQueries, diagnostics)
                     Helper.validateDiscoveredStoredProcedures(log, parser, discoveredProcedures, diagnostics)
@@ -205,9 +204,12 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
             warningCount       : warningCount,
             diagnostics        : diagnostics.collect { it.findAll { key, value -> key != 'kind' } }
         ]
+        if (setupFailure != null) {
+            report.setupError = setupFailure.message ?: setupFailure.toString()
+        }
         List<Map> results = diagnostics.collect { Map diagnostic ->
             String className = declaringClasses[[diagnostic.kind, diagnostic.target]]
-            LintReports.result(diagnostic, className, sourceUris)
+            LintReports.result(diagnostic, className, sourceUris, sourceLines[className])
         }
         LintReports.write(reportFile, sarifFile, report, results, setupFailure != null)
 
@@ -256,6 +258,7 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
         /** Collected fully qualified entity class names discovered during the scan. */
         private final List<String> classes
         private final Map<List<String>, String> declaringClasses
+        private final Map<String, Integer> sourceLines
 
         private String currentClassName
 
@@ -266,16 +269,19 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
          * @param procedures The mutable map to populate with discovered stored procedures.
          * @param classes    The mutable list to populate with discovered class names.
          * @param declaringClasses The class declaring each named query or procedure.
+         * @param sourceLines The first source line available from each compiled class.
          */
         ComprehensiveMetadataScanner(Map<String, String> queries,
                                      Map<String, Map<String, Set<String>>> procedures,
                                      List<String> classes,
-                                     Map<List<String>, String> declaringClasses) {
+                                     Map<List<String>, String> declaringClasses,
+                                     Map<String, Integer> sourceLines) {
             super(Opcodes.ASM9)
             this.queries = queries
             this.procedures = procedures
             this.classes = classes
             this.declaringClasses = declaringClasses
+            this.sourceLines = sourceLines
         }
 
         /** {@inheritDoc} */
@@ -292,10 +298,23 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
                 classes.add(currentClassName)
             }
             if (descriptor in ['Ljakarta/persistence/NamedQuery;', 'Ljavax/persistence/NamedQuery;']) {
-                return new NamedQueryDataExtractor({ String name, String query ->
-                    queries[name] = query
-                    declaringClasses[['Query', name]] = currentClassName
-                })
+                return namedQueryExtractor()
+            }
+            if (descriptor in ['Ljakarta/persistence/NamedQueries;', 'Ljavax/persistence/NamedQueries;']) {
+                return new AnnotationVisitor(Opcodes.ASM9) {
+                    @Override
+                    AnnotationVisitor visitArray(String attribute) {
+                        if (attribute != 'value') {
+                            return null
+                        }
+                        return new AnnotationVisitor(Opcodes.ASM9) {
+                            @Override
+                            AnnotationVisitor visitAnnotation(String name, String nestedDescriptor) {
+                                return namedQueryExtractor()
+                            }
+                        }
+                    }
+                }
             }
             if (descriptor in ['Ljakarta/persistence/NamedStoredProcedureQuery;', 'Ljavax/persistence/NamedStoredProcedureQuery;']) {
                 return new StoredProcedureDataExtractor({ String name, Map<String, Set<String>> procedure ->
@@ -304,6 +323,25 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
                 })
             }
             return null
+        }
+
+        private AnnotationVisitor namedQueryExtractor() {
+            return new NamedQueryDataExtractor({ String name, String query ->
+                queries[name] = query
+                declaringClasses[['Query', name]] = currentClassName
+            })
+        }
+
+        @Override
+        MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+            return new MethodVisitor(Opcodes.ASM9) {
+                @Override
+                void visitLineNumber(int line, Label start) {
+                    if (line > 0) {
+                        sourceLines.merge(currentClassName, line) { previous, current -> Math.min(previous, current) }
+                    }
+                }
+            }
         }
 
     }
@@ -429,6 +467,38 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
             return PersistenceServiceResolver.resolvePersistenceServiceProvider(jpaVersion, NamedObjectParserFactory)
         }
 
+        private static NamedObjectParser openParser(NamedObjectParserFactory factory,
+                                                    List<String> discoveredClasses,
+                                                    Map<String, Object> settings,
+                                                    boolean overrideQueryErrors,
+                                                    List<Map> diagnostics) {
+            try {
+                return factory.newNamedObjectParser(discoveredClasses, settings)
+            } catch (Exception e) {
+                if (!overrideQueryErrors) {
+                    throw e
+                }
+                if (e.class.name == 'org.hibernate.query.NamedQueryValidationException') {
+                    e.errors.each { String name, Throwable cause ->
+                        diagnostics.add(queryError(name, cause))
+                    }
+                } else if (e.class.name == 'org.hibernate.HibernateException' && e.message?.startsWith('Errors in named queries: ')) {
+                    // Hibernate 5 supplies one aggregate for the full registry, with no structured error map.
+                    diagnostics.add(queryError(null, e))
+                } else {
+                    throw e
+                }
+                // Startup already checked Hibernate's full registry. Retry to inspect local metadata
+                // for parameter diagnostics after the first session factory failed to open.
+                return factory.newNamedObjectParser(discoveredClasses, settings + ['hibernate.query.startup_check': false])
+            }
+        }
+
+        private static Map queryError(String name, Throwable cause) {
+            return [severity: 'ERROR', ruleId: 'JPA-Q001', kind: 'Query', target: name, parameter: null,
+                    message: cause.message ?: cause.toString()]
+        }
+
         private static void validateDiscoveredQueries(Logger log,
                                                       NamedObjectParser parser,
                                                       Map<String, String> discoveredQueries,
@@ -437,16 +507,18 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
                 return
             }
 
+            Set<String> reported = diagnostics.findAll { it.ruleId == 'JPA-Q001' }*.target as Set
             log.lifecycle("⏳ Driving native ANTLR4 query semantic validation sweep...")
             discoveredQueries.each { String name, String queryString ->
+                if (reported.contains(name)) {
+                    return
+                }
                 try {
                     NamedObjectDescriptor descriptor = parser.parseQuery(name, queryString)
                     log.lifecycle("   ✅ Query '${name}' passed semantic compilation checks.")
                     checkParameterNames(diagnostics, 'Query', name, descriptor.namedParameters())
                 } catch (Exception e) {
-                    Throwable cause = e.getCause() ?: e
-                    diagnostics.add([severity: 'ERROR', ruleId: 'JPA-Q001', kind: 'Query',
-                                     target: name, parameter: null, message: cause.message ?: cause.toString()])
+                    diagnostics.add(queryError(name, e.cause ?: e))
                 }
             }
         }
@@ -499,12 +571,13 @@ abstract class LintNamedQueriesWorker implements WorkAction<LintNamedQueriesPara
                                            Map<String, String> queries,
                                            Map<String, Map<String, Set<String>>> procedures,
                                            List<String> classes,
-                                           Map<List<String>, String> declaringClasses) {
+                                           Map<List<String>, String> declaringClasses,
+                                           Map<String, Integer> sourceLines) {
             classFile.withInputStream { is ->
                 try {
                     ClassReader reader = new ClassReader(is)
-                    reader.accept(new ComprehensiveMetadataScanner(queries, procedures, classes, declaringClasses),
-                        ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+                    reader.accept(new ComprehensiveMetadataScanner(queries, procedures, classes, declaringClasses, sourceLines),
+                        ClassReader.SKIP_FRAMES)
                 } catch (Exception e) {
                     log.warn("⚠️ Warning: Failed to sweep class file metrics for ${classFile.name}: ${e.message}")
                 }

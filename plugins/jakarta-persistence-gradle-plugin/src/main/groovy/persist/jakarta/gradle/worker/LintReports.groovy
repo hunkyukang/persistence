@@ -20,6 +20,8 @@ import groovy.json.JsonOutput
 import org.gradle.api.GradleException
 import persistence.tools.LintSeverity
 
+import java.nio.file.Files
+
 /** Shared severity resolution and report output for both lint workers. */
 final class LintReports {
 
@@ -38,8 +40,6 @@ final class LintReports {
     }
 
     static void write(File jsonFile, File sarifFile, Map report, List<Map> results, boolean setupFailed = false) {
-        writeJson(jsonFile, report)
-
         List<String> ruleIds = results.collect { it.ruleId }.findAll().toSorted().unique()
         Map run = [
             tool: [driver: [name: 'JPersist', rules: ruleIds.collect { [id: it] }]],
@@ -55,24 +55,30 @@ final class LintReports {
             version: '2.1.0',
             runs: [run]
         ])
+
+        // Check the actual files after creating SARIF so new paths and links are covered.
+        if (!Files.notExists(jsonFile.toPath()) && Files.isSameFile(jsonFile.toPath(), sarifFile.toPath())) {
+            throw new GradleException('JPersist JSON and SARIF reports must use different files.')
+        }
+        writeJson(jsonFile, report)
     }
 
-    static Map result(Map diagnostic, String className, Map<String, String> sourceUris) {
+    static Map result(Map diagnostic, String className, Map<String, String> sourceUris, Integer sourceLine = null) {
         String level = diagnostic.severity == 'INFO' ? 'note' : diagnostic.severity.toLowerCase(Locale.ROOT)
-        String member = diagnostic.attributeName ?: diagnostic.target
-        String label = member && className ? "${className}#${member}" : (member ?: className)
         Map result = [level: level, message: [text: 'JPersist linter reported a diagnostic.']]
         if (diagnostic.ruleId) {
             result.ruleId = diagnostic.ruleId
         }
         if (className) {
-            Map location = [logicalLocations: [[fullyQualifiedName: label]]]
             String sourceName = className.split('\\$', 2)[0].replace('.', '/') + '.java'
             String uri = sourceUris[sourceName]
             if (uri) {
-                location.physicalLocation = [artifactLocation: [uri: uri]]
+                Map physicalLocation = [artifactLocation: [uri: uri]]
+                if (sourceLine) {
+                    physicalLocation.region = [startLine: sourceLine]
+                }
+                result.locations = [[physicalLocation: physicalLocation]]
             }
-            result.locations = [location]
         }
         return result
     }
